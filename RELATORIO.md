@@ -2,6 +2,7 @@
 
 **Aluno:** Carlos Vitor Freitas Santos · **Matrícula:** 20230014111  
 **Disciplina:** GDCOC0098 · Big Data (UFPB) · **Engine:** PostgreSQL 18.7  
+**Repositório:** <https://github.com/carlosfreits/postgresql-por-dentro>  
 **Ambiente:** imagem `postgres:18` no Docker Desktop (Windows 11, WSL2)  
 **Como reproduzir:** `python run_all.py --fresh` · saídas completas em `outputs/D1.txt` a `outputs/D6.txt`
 
