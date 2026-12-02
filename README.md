@@ -26,7 +26,7 @@ amplificações RUM e busca textual transacional.
 |---|---|
 | 1. Repositório reproduzível: `docker-compose.yml` + scripts que executam D1–D6 do zero | [`docker-compose.yml`](docker-compose.yml), [`run_all.py`](run_all.py), [`demos/`](demos/) |
 | 2. Saídas reais de cada demonstração | [`outputs/D1.txt`](outputs/D1.txt) … [`outputs/D6.txt`](outputs/D6.txt) |
-| 3. Relatório curto (4–6 páginas) ligando cada evidência ao conceito da aula | [`RELATORIO.md`](RELATORIO.md) |
+| 3. Relatório curto (4–6 páginas) ligando cada evidência ao conceito da aula | [`RELATORIO.pdf`](RELATORIO.pdf) (5 páginas) · versão Markdown: [`RELATORIO.md`](RELATORIO.md) |
 
 ## Requisitos
 
