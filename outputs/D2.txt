@@ -1,0 +1,104 @@
+# D2 — Escrita e durabilidade (WAL + crash recovery)
+# executado em 2026-11-24T17:20:10
+
+## Uma escrita = registros no WAL (pg_waldump)
+
+=> SELECT pg_relation_filenode('inmet_wal') AS filenode, pg_relation_filepath('inmet_wal') AS arquivo
+filenode | arquivo         
+---------+-----------------
+16450    | base/16384/16450
+(1 linha)
+
+LSN antes do INSERT: 0/1C560B0
+
+=> INSERT INTO inmet_wal VALUES ('A320', '2026-11-12 10:00-03', 27.9) RETURNING ctid, xmin
+ctid  | xmin
+------+-----
+(0,1) | 761 
+(1 linha)
+
+=> SELECT %s::pg_lsn AS antes, %s::pg_lsn AS depois, pg_wal_lsn_diff(%s, %s) AS bytes_de_wal, pg_walfile_name(%s) AS segmento
+antes     | depois    | bytes_de_wal | segmento                
+----------+-----------+--------------+-------------------------
+0/1C560B0 | 0/1C581F8 | 8520         | 000000010000000000000001
+(1 linha)
+
+$ pg_waldump -s 0/1C560B0 -e 0/1C581F8
+rmgr: XLOG        len (rec/tot):     49/  8141, tx:          0, lsn: 0/01C560B0, prev 0/01C55F60, desc: FPI_FOR_HINT , blkref #0: rel 1663/16384/1255 blk 47 FPW
+rmgr: Heap2       len (rec/tot):     58/    58, tx:          0, lsn: 0/01C58098, prev 0/01C560B0, desc: PRUNE_ON_ACCESS , isCatalogRel: F, nplans: 0, nredirected: 0, ndead: 2, nunused: 1, dead: [23, 24], unused: [25], blkref #0: rel 1663/16384/1255 blk 47
+rmgr: Heap        len (rec/tot):     78/    78, tx:        761, lsn: 0/01C580D8, prev 0/01C58098, desc: INSERT+INIT off: 1, flags: 0x00, blkref #0: rel 1663/16384/16450 blk 0
+rmgr: Btree       len (rec/tot):     90/    90, tx:        761, lsn: 0/01C58128, prev 0/01C580D8, desc: NEWROOT level: 0, blkref #0: rel 1663/16384/16455 blk 1, blkref #2: rel 1663/16384/16455 blk 0
+rmgr: Btree       len (rec/tot):     72/    72, tx:        761, lsn: 0/01C58188, prev 0/01C58128, desc: INSERT_LEAF off: 1, blkref #0: rel 1663/16384/16455 blk 1
+rmgr: Transaction len (rec/tot):     34/    34, tx:        761, lsn: 0/01C581D0, prev 0/01C58188, desc: COMMIT 2026-11-24 20:20:10.255412 UTC
+Heap/INSERT = a tupla; Btree/INSERT_LEAF = a entrada do índice; Transaction/COMMIT = o que o fsync do COMMIT torna durável.
+
+## O log crescendo com uma carga de 200 mil leituras
+
+[antes] => SELECT count(*) AS segmentos, pg_size_pretty(sum(size)) AS tamanho_pg_wal, pg_current_wal_lsn() AS lsn, pg_walfile_name(pg_current_wal_lsn()) AS segmento_atual FROM pg_ls_waldir()
+segmentos | tamanho_pg_wal | lsn       | segmento_atual          
+----------+----------------+-----------+-------------------------
+2         | 32 MB          | 0/1C5A258 | 000000010000000000000001
+(1 linha)
+
+[depois] => SELECT count(*) AS segmentos, pg_size_pretty(sum(size)) AS tamanho_pg_wal, pg_current_wal_lsn() AS lsn, pg_walfile_name(pg_current_wal_lsn()) AS segmento_atual FROM pg_ls_waldir()
+segmentos | tamanho_pg_wal | lsn       | segmento_atual          
+----------+----------------+-----------+-------------------------
+3         | 48 MB          | 0/3A79FF8 | 000000010000000000000003
+(1 linha)
+
+=> SELECT pg_size_pretty(pg_wal_lsn_diff(%s, %s)) AS wal_gerado, pg_size_pretty(pg_relation_size('inmet_wal')) AS tamanho_da_tabela
+wal_gerado | tamanho_da_tabela
+-----------+------------------
+30 MB      | 10192 kB         
+(1 linha)
+O LSN só anda para a frente: o WAL é um log sequencial, só se acrescenta no fim.
+
+## kill -9 no meio do trabalho e crash recovery
+
+[sessão 1] => INSERT INTO inmet_wal VALUES ('A320', '2026-11-12 12:00-03', 31.2) RETURNING 'CONFIRMADA (COMMIT)' AS situacao, xmin
+situacao            | xmin
+--------------------+-----
+CONFIRMADA (COMMIT) | 763 
+(1 linha)
+
+[sessão 2, transação aberta] => INSERT INTO inmet_wal VALUES ('A320', '2026-11-12 13:00-03', 99.9) RETURNING 'SEM COMMIT' AS situacao, xmin
+situacao   | xmin
+-----------+-----
+SEM COMMIT | 764 
+(1 linha)
+
+[último checkpoint] => SELECT checkpoint_lsn, redo_lsn, checkpoint_time FROM pg_control_checkpoint()
+checkpoint_lsn | redo_lsn  | checkpoint_time          
+---------------+-----------+--------------------------
+0/1C2BB88      | 0/1C2BB30 | 2026-11-24 17:20:08-03:00
+(1 linha)
+
+[agora] => SELECT pg_current_wal_lsn() AS lsn_atual
+lsn_atual
+---------
+0/3A7A0D0
+(1 linha)
+O LSN atual está à frente do redo_lsn: as páginas novas ainda não foram gravadas pelo checkpointer, só o WAL.
+
+$ docker compose kill -s SIGKILL db
+Container pg-engine-lab-db-1 Killing 
+ Container pg-engine-lab-db-1 Killed
+$ docker compose start db
+Container pg-engine-lab-db-1 Starting 
+ Container pg-engine-lab-db-1 Started
+
+Log do servidor ao subir de novo:
+db-1  | 2026-11-24 20:20:14.076 UTC [32] LOG:  database system was interrupted; last known up at 2026-11-24 20:20:08 UTC
+db-1  | 2026-11-24 20:20:14.403 UTC [32] LOG:  database system was not properly shut down; automatic recovery in progress
+db-1  | 2026-11-24 20:20:14.407 UTC [32] LOG:  redo starts at 0/1C2BB30
+db-1  | 2026-11-24 20:20:14.677 UTC [32] LOG:  redo done at 0/3A7A0A8 system usage: CPU: user: 0.16 s, system: 0.09 s, elapsed: 0.27 s
+db-1  | 2026-11-24 20:20:14.683 UTC [30] LOG:  checkpoint starting: end-of-recovery immediate wait
+db-1  | 2026-11-24 20:20:14.748 UTC [30] LOG:  checkpoint complete: wrote 2167 buffers (13.2%), wrote 3 SLRU buffers; 0 WAL file(s) added, 0 removed, 2 recycled; write=0.034 s, sync=0.016 s, total=0.067 s; sync files=33, longest=0.008 s, average=0.001 s; distance=31033 kB, estimate=31033 kB; lsn=0/3A7A0D0, redo lsn=0/3A7A0D0
+db-1  | 2026-11-24 20:20:14.756 UTC [1] LOG:  database system is ready to accept connections
+
+[após recovery] => SELECT estacao, ts, temp, xmin FROM inmet_wal WHERE estacao = 'A320' AND ts IN ('2026-11-12 12:00-03', '2026-11-12 13:00-03') ORDER BY ts
+estacao | ts                        | temp | xmin
+--------+---------------------------+------+-----
+A320    | 2026-11-12 12:00:00-03:00 | 31.2 | 763 
+(1 linha)
+A leitura confirmada (31.2) sobreviveu; a de 99.9, sem COMMIT, não existe.

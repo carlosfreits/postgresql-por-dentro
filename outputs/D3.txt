@@ -1,0 +1,211 @@
+# D3 — Concorrência e versões (MVCC no heap)
+# executado em 2026-11-24T17:20:15
+
+## Roteiro da aula: A escreve, B lê em REPEATABLE READ
+
+[estado inicial] => SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,1) | 764  | 0    | 27.9
+(1 linha)
+
+[T1 A: BEGIN] => SELECT pg_current_xact_id() AS xid_de_A
+xid_de_a
+--------
+765     
+(1 linha)
+
+[T2 B: BEGIN RR] => SELECT pg_current_snapshot() AS snapshot_de_B
+snapshot_de_b
+-------------
+765:765:     
+(1 linha)
+
+[T3 A] => UPDATE inmet SET temp = 28.4 WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+UPDATE 1
+
+[T4 B] => SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,1) | 764  | 765  | 27.9
+(1 linha)
+B vê a versão antiga: o xmax já é o XID de A, mas para o snapshot de B esse XID ainda não terminou (está no xip, ou é >= xmax do snapshot = último XID concluído + 1). B não esperou nada.
+
+[página 0 agora] => SELECT lp, lp_flags, t_xmin, t_xmax, t_ctid,
+       (t_infomask2 & 16384) > 0 AS hot_updated,
+       (t_infomask2 & 32768) > 0 AS heap_only
+  FROM heap_page_items(get_raw_page('inmet', 0))
+lp | lp_flags | t_xmin | t_xmax | t_ctid | hot_updated | heap_only
+---+----------+--------+--------+--------+-------------+----------
+1  | 1        | 764    | 765    | (0,2)  | True        | False    
+2  | 1        | 765    | 0      | (0,2)  | False       | True     
+(2 linhas)
+
+[T5 A] COMMIT
+
+[T6 B (mesmo snapshot)] => SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,1) | 764  | 765  | 27.9
+(1 linha)
+
+[T7 B] COMMIT
+
+[T7 B (novo snapshot)] => SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,2) | 765  | 0    | 28.4
+(1 linha)
+
+## As duas versões na página e a cadeia HOT
+
+=> SELECT lp, lp_flags, t_xmin, t_xmax, t_ctid,
+       (t_infomask2 & 16384) > 0 AS hot_updated,
+       (t_infomask2 & 32768) > 0 AS heap_only
+  FROM heap_page_items(get_raw_page('inmet', 0))
+lp | lp_flags | t_xmin | t_xmax | t_ctid | hot_updated | heap_only
+---+----------+--------+--------+--------+-------------+----------
+1  | 1        | 764    | 765    | (0,2)  | True        | False    
+2  | 1        | 765    | 0      | (0,2)  | False       | True     
+(2 linhas)
+lp 1 = versão antiga (xmax preenchido, t_ctid aponta para a nova, HOT_UPDATED).
+lp 2 = versão nova (heap_only: nenhum índice aponta direto para ela).
+
+=> SELECT itemoffset, ctid AS tid_no_heap FROM bt_page_items('inmet_estacao_ts_idx', 1)
+itemoffset | tid_no_heap
+-----------+------------
+1          | (0,1)      
+(1 linha)
+O índice continua apontando para (0,1): foi um HOT update, o índice não foi tocado.
+
+=> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush
+------------------------
+                        
+(1 linha)
+
+=> SELECT n_tup_upd, n_tup_hot_upd, n_live_tup, n_dead_tup FROM pg_stat_user_tables WHERE relname = 'inmet'
+n_tup_upd | n_tup_hot_upd | n_live_tup | n_dead_tup
+----------+---------------+------------+-----------
+1         | 1             | 1          | 1         
+(1 linha)
+
+## Variações: READ COMMITTED e ROLLBACK
+
+[B em READ COMMITTED, antes] => SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,2) | 765  | 0    | 28.4
+(1 linha)
+
+[A] => UPDATE inmet SET temp = 28.6 WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03' RETURNING pg_current_xact_id() AS xid_a
+xid_a
+-----
+766  
+(1 linha)
+
+[B na mesma transação, depois do COMMIT de A] => SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,3) | 766  | 0    | 28.6
+(1 linha)
+Em READ COMMITTED cada comando tira um snapshot novo, então B já vê 28.6.
+
+[A] => UPDATE inmet SET temp = 99.9 WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03' RETURNING pg_current_xact_id()::text AS xid_a
+xid_a
+-----
+767  
+(1 linha)
+
+[A] ROLLBACK
+
+=> SELECT pg_xact_status(%s::xid8) AS status_no_pg_xact
+status_no_pg_xact
+-----------------
+aborted          
+(1 linha)
+
+=> SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,3) | 766  | 767  | 28.6
+(1 linha)
+
+=> SELECT lp, lp_flags, t_xmin, t_xmax, t_ctid,
+       (t_infomask2 & 16384) > 0 AS hot_updated,
+       (t_infomask2 & 32768) > 0 AS heap_only
+  FROM heap_page_items(get_raw_page('inmet', 0))
+lp | lp_flags | t_xmin | t_xmax | t_ctid | hot_updated | heap_only
+---+----------+--------+--------+--------+-------------+----------
+1  | 1        | 764    | 765    | (0,2)  | True        | False    
+2  | 1        | 765    | 766    | (0,3)  | True        | True     
+3  | 1        | 766    | 767    | (0,4)  | True        | True     
+4  | 1        | 767    | 0      | (0,4)  | False       | True     
+(4 linhas)
+A versão 99.9 continua fisicamente na página (xmin abortado): o rollback não desfaz nada, só marca a transação como abortada. Sobra resíduo para o VACUUM.
+
+## Dois escritores: B em READ COMMITTED
+
+[B (READ COMMITTED) lê primeiro] => SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,1) | 768  | 0    | 27.9
+(1 linha)
+
+[A atualiza, sem COMMIT] => UPDATE inmet SET temp = 28.4 WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03' RETURNING pg_backend_pid() AS pid_a
+pid_a
+-----
+43   
+(1 linha)
+
+[B] UPDATE inmet SET temp = 30.0 ...  (disparado em paralelo)
+
+[enquanto B espera] => SELECT application_name, state, wait_event_type, wait_event, pg_blocking_pids(pid) AS bloqueado_por FROM pg_stat_activity WHERE application_name IN ('demo_A', 'demo_B') ORDER BY 1
+application_name | state               | wait_event_type | wait_event    | bloqueado_por
+-----------------+---------------------+-----------------+---------------+--------------
+demo_A           | idle in transaction | Client          | ClientRead    | []           
+demo_B           | active              | Lock            | transactionid | [43]         
+(2 linhas)
+
+[A] COMMIT
+[B] UPDATE concluído, temp = 30.0 (esperou 1.50 s)
+
+[resultado final] => SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,3) | 770  | 770  | 30.0
+(1 linha)
+
+## Dois escritores: B em REPEATABLE READ
+
+[B (REPEATABLE READ) lê primeiro] => SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,1) | 771  | 0    | 27.9
+(1 linha)
+
+[A atualiza, sem COMMIT] => UPDATE inmet SET temp = 28.4 WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03' RETURNING pg_backend_pid() AS pid_a
+pid_a
+-----
+53   
+(1 linha)
+
+[B] UPDATE inmet SET temp = 30.0 ...  (disparado em paralelo)
+
+[enquanto B espera] => SELECT application_name, state, wait_event_type, wait_event, pg_blocking_pids(pid) AS bloqueado_por FROM pg_stat_activity WHERE application_name IN ('demo_A', 'demo_B') ORDER BY 1
+application_name | state               | wait_event_type | wait_event    | bloqueado_por
+-----------------+---------------------+-----------------+---------------+--------------
+demo_A           | idle in transaction | Client          | ClientRead    | []           
+demo_B           | active              | Lock            | transactionid | [53]         
+(2 linhas)
+
+[A] COMMIT
+[B] ERRO 40001: could not serialize access due to concurrent update (esperou 1.53 s)
+
+[resultado final] => SELECT ctid, xmin, xmax, temp FROM inmet WHERE estacao = 'A320' AND ts = '2026-11-12 10:00-03'
+ctid  | xmin | xmax | temp
+------+------+------+-----
+(0,2) | 772  | 0    | 28.4
+(1 linha)
+
+No PostgreSQL o segundo escritor ESPERA o lock de linha. Em READ COMMITTED ele reaplica o UPDATE na versão nova; em REPEATABLE READ recebe erro de serialização e a aplicação precisa repetir a transação.

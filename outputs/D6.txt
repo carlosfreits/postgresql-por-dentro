@@ -1,0 +1,142 @@
+# D6 — Extensão: busca textual com GIN
+# executado em 2026-11-24T17:20:45
+
+## Tabela com tsvector gerado e índice GIN
+
+=> SELECT id, titulo, doc FROM materiais WHERE id <= 3 ORDER BY id
+id | titulo                                   | doc                                      
+---+------------------------------------------+------------------------------------------
+1  | Particionamento consistente no Cassandra | 'cassandr':4 'consistent':2 'particion':1
+2  | Particionar tabelas no PostgreSQL        | 'particion':1 'postgresql':4 'tabel':2   
+3  | Consistência eventual no MongoDB         | 'consistent':1 'eventual':2 'mongodb':4  
+(3 linhas)
+Minúsculas, sem palavras vazias ('no') e reduzido ao radical: particionamento e particionar viram o mesmo lexema.
+
+## Buscar 'particionamento consistente' (seção 09, Figura 18)
+
+=> SELECT plainto_tsquery('portuguese', 'particionamento consistente') AS consulta
+consulta                  
+--------------------------
+'particion' & 'consistent'
+(1 linha)
+
+=> SELECT id, titulo, round(ts_rank(doc, q)::numeric, 4) AS rank
+  FROM materiais, plainto_tsquery('portuguese', %s) q
+ WHERE doc @@ q ORDER BY rank DESC, id
+id | titulo                                   | rank  
+---+------------------------------------------+-------
+1  | Particionamento consistente no Cassandra | 0.0991
+(1 linha)
+
+[qualquer termo] => SELECT id, titulo, round(ts_rank(doc, q)::numeric, 4) AS rank
+  FROM materiais, websearch_to_tsquery('portuguese', %s) q
+ WHERE doc @@ q ORDER BY rank DESC, id
+id | titulo                                   | rank  
+---+------------------------------------------+-------
+1  | Particionamento consistente no Cassandra | 0.0608
+2  | Particionar tabelas no PostgreSQL        | 0.0304
+3  | Consistência eventual no MongoDB         | 0.0304
+(3 linhas)
+
+Plano escolhido pelo otimizador (com 50 mil documentos)
+  Bitmap Heap Scan on materiais (actual rows=1.00 loops=1)
+    Recheck Cond: (doc @@ '''particion'' & ''consistent'''::tsquery)
+    Heap Blocks: exact=1
+    Buffers: shared hit=27
+    ->  Bitmap Index Scan on materiais_doc_gin (actual rows=1.00 loops=1)
+          Index Cond: (doc @@ '''particion'' & ''consistent'''::tsquery)
+          Index Searches: 1
+          Buffers: shared hit=26
+  Planning:
+    Buffers: shared hit=1
+  Planning Time: 0.033 ms
+  Execution Time: 0.165 ms
+O ranking nativo (ts_rank) é por frequência de termos, não BM25.
+
+## O índice é atualizado junto com o dado? (grave e busque imediatamente)
+[A] INSERT (sem COMMIT) — WAL da linha + índices na mesma transação:
+  Insert on materiais (actual rows=0.00 loops=1)
+    Buffers: shared hit=97
+    WAL: records=3 bytes=412
+    ->  Result (actual rows=1.00 loops=1)
+          Buffers: shared hit=15
+  Planning:
+    Buffers: shared hit=13
+
+[A busca, antes do COMMIT] => SELECT id, titulo, round(ts_rank(doc, q)::numeric, 4) AS rank
+  FROM materiais, plainto_tsquery('portuguese', %s) q
+ WHERE doc @@ q ORDER BY rank DESC, id
+id    | titulo                               | rank  
+------+--------------------------------------+-------
+50004 | Compactação de SSTables no Cassandra | 0.0985
+(1 linha)
+
+[B busca, antes do COMMIT de A] => SELECT id, titulo, round(ts_rank(doc, q)::numeric, 4) AS rank
+  FROM materiais, plainto_tsquery('portuguese', %s) q
+ WHERE doc @@ q ORDER BY rank DESC, id
+id | titulo | rank
+---+--------+-----
+(0 linhas)
+
+[A] COMMIT
+
+[B busca, depois do COMMIT] => SELECT id, titulo, round(ts_rank(doc, q)::numeric, 4) AS rank
+  FROM materiais, plainto_tsquery('portuguese', %s) q
+ WHERE doc @@ q ORDER BY rank DESC, id
+id    | titulo                               | rank  
+------+--------------------------------------+-------
+50004 | Compactação de SSTables no Cassandra | 0.0985
+(1 linha)
+
+[A, segundo INSERT ainda aberto] => SELECT id, titulo, round(ts_rank(doc, q)::numeric, 4) AS rank
+  FROM materiais, plainto_tsquery('portuguese', %s) q
+ WHERE doc @@ q ORDER BY rank DESC, id
+id    | titulo                                            | rank  
+------+---------------------------------------------------+-------
+50004 | Compactação de SSTables no Cassandra              | 0.0985
+50005 | Rascunho descartado sobre compactação de SSTables | 0.0985
+(2 linhas)
+
+[A] ROLLBACK
+
+[B, depois do ROLLBACK] => SELECT id, titulo, round(ts_rank(doc, q)::numeric, 4) AS rank
+  FROM materiais, plainto_tsquery('portuguese', %s) q
+ WHERE doc @@ q ORDER BY rank DESC, id
+id    | titulo                               | rank  
+------+--------------------------------------+-------
+50004 | Compactação de SSTables no Cassandra | 0.0985
+(1 linha)
+Visibilidade do índice = visibilidade do dado (mesmo MVCC, mesmo COMMIT): nunca há atraso, e um ROLLBACK desfaz os dois. Compare com o mongot do MongoDB (consistência eventual).
+
+## Onde o índice mora: páginas do próprio banco (pending list do GIN)
+
+[após VACUUM] => SELECT version, pending_pages, pending_tuples FROM pgstatginindex('materiais_doc_gin')
+version | pending_pages | pending_tuples
+--------+---------------+---------------
+2       | 0             | 0             
+(1 linha)
+
+[após INSERT de 200 linhas] => SELECT version, pending_pages, pending_tuples FROM pgstatginindex('materiais_doc_gin')
+version | pending_pages | pending_tuples
+--------+---------------+---------------
+2       | 2             | 200           
+(1 linha)
+Com fastupdate=on as entradas novas vão primeiro para a pending list (inserção rápida).
+
+=> SELECT gin_clean_pending_list('materiais_doc_gin') AS paginas_consolidadas
+paginas_consolidadas
+--------------------
+2                   
+(1 linha)
+
+[após consolidar] => SELECT version, pending_pages, pending_tuples FROM pgstatginindex('materiais_doc_gin')
+version | pending_pages | pending_tuples
+--------+---------------+---------------
+2       | 0             | 0             
+(1 linha)
+
+=> SELECT pg_size_pretty(pg_relation_size('materiais')) AS heap, pg_size_pretty(pg_relation_size('materiais_doc_gin')) AS gin, pg_relation_filepath('materiais_doc_gin') AS arquivo_do_indice
+heap  | gin     | arquivo_do_indice
+------+---------+------------------
+15 MB | 7392 kB | base/16384/24733 
+(1 linha)

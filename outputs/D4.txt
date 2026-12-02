@@ -1,0 +1,208 @@
+# D4 — Limpeza (VACUUM, horizonte e freeze)
+# executado em 2026-11-24T17:20:19
+
+## 20000 leituras, autovacuum desligado nesta tabela
+  NOTICE: table "inmet_bloat" does not exist, skipping
+
+[recém-carregada] => SELECT n_live_tup, n_dead_tup,
+       pg_size_pretty(pg_relation_size('inmet_bloat')) AS tabela,
+       pg_size_pretty(pg_relation_size('inmet_bloat_idx')) AS indice
+  FROM pg_stat_user_tables WHERE relname = 'inmet_bloat'
+n_live_tup | n_dead_tup | tabela  | indice
+-----------+------------+---------+-------
+20000      | 0          | 1024 kB | 632 kB
+(1 linha)
+
+[recém-carregada] => SELECT table_len, tuple_count, dead_tuple_count, dead_tuple_percent, free_percent
+  FROM pgstattuple('inmet_bloat')
+table_len | tuple_count | dead_tuple_count | dead_tuple_percent | free_percent
+----------+-------------+------------------+--------------------+-------------
+1048576   | 20000       | 0                | 0.0                | 0.52        
+(1 linha)
+
+## Três rodadas de UPDATE em todas as linhas (correção de calibração)
+
+[após 3 UPDATEs] => SELECT n_live_tup, n_dead_tup,
+       pg_size_pretty(pg_relation_size('inmet_bloat')) AS tabela,
+       pg_size_pretty(pg_relation_size('inmet_bloat_idx')) AS indice
+  FROM pg_stat_user_tables WHERE relname = 'inmet_bloat'
+n_live_tup | n_dead_tup | tabela  | indice 
+-----------+------------+---------+--------
+20000      | 59944      | 4072 kB | 1240 kB
+(1 linha)
+
+[após 3 UPDATEs] => SELECT table_len, tuple_count, dead_tuple_count, dead_tuple_percent, free_percent
+  FROM pgstattuple('inmet_bloat')
+table_len | tuple_count | dead_tuple_count | dead_tuple_percent | free_percent
+----------+-------------+------------------+--------------------+-------------
+4169728   | 20000       | 20000            | 22.45              | 45.99       
+(1 linha)
+Cada UPDATE gravou uma linha inteira nova; as antigas continuam no arquivo (bloat).
+n_dead_tup (estatística acumulada) > dead_tuple_count (contagem exata do pgstattuple): parte das versões mortas já foi removida pelo page pruning, feito ao acessar a página.
+
+## VACUUM com uma transação longa aberta (segurando o horizonte)
+
+[sessão longa (fica aberta)] => SELECT count(*) AS linhas_vistas, pg_current_snapshot() AS snapshot FROM inmet_bloat
+linhas_vistas | snapshot
+--------------+---------
+20000         | 778:778:
+(1 linha)
+
+=> VACUUM (VERBOSE) inmet_bloat   -- com a sessão longa aberta
+  INFO: vacuuming "engine.public.inmet_bloat"
+  INFO: finished vacuuming "engine.public.inmet_bloat": index scans: 1
+pages: 0 removed, 636 remain, 636 scanned (100.00% of total), 0 eagerly scanned
+tuples: 91 removed, 40000 remain, 20000 are dead but not yet removable
+removable cutoff: 778, which was 1 XIDs old when operation ended
+new relfrozenxid: 777, which is 3 XIDs ahead of previous value
+frozen: 0 pages from table (0.00% of total) had 0 tuples frozen
+visibility map: 379 pages set all-visible, 379 pages set all-frozen (0 were all-visible)
+index scan needed: 382 pages from table (60.06% of total) had 59853 dead item identifiers removed
+index "inmet_bloat_idx": pages: 155 in total, 0 newly deleted, 0 currently deleted, 0 reusable
+I/O timings: read: 0.000 ms, write: 0.036 ms
+avg read rate: 0.000 MB/s, avg write rate: 2.110 MB/s
+buffer usage: 1830 hits, 0 reads, 4 dirtied
+WAL usage: 921 records, 4 full page images, 373968 bytes, 0 buffers full
+system usage: CPU: user: 0.01 s, system: 0.00 s, elapsed: 0.01 s
+  INFO: vacuuming "engine.pg_toast.pg_toast_24657"
+  INFO: finished vacuuming "engine.pg_toast.pg_toast_24657": index scans: 0
+pages: 0 removed, 0 remain, 0 scanned (100.00% of total), 0 eagerly scanned
+tuples: 0 removed, 0 remain, 0 are dead but not yet removable
+removable cutoff: 778, which was 1 XIDs old when operation ended
+new relfrozenxid: 778, which is 4 XIDs ahead of previous value
+frozen: 0 pages from table (100.00% of total) had 0 tuples frozen
+visibility map: 0 pages set all-visible, 0 pages set all-frozen (0 were all-visible)
+index scan not needed: 0 pages from table (100.00% of total) had 0 dead item identifiers removed
+I/O timings: read: 1.150 ms, write: 0.000 ms
+avg read rate: 5.653 MB/s, avg write rate: 0.000 MB/s
+buffer usage: 27 hits, 1 reads, 0 dirtied
+WAL usage: 1 records, 0 full page images, 258 bytes, 0 buffers full
+system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s
+
+[VACUUM bloqueado pelo horizonte] => SELECT n_live_tup, n_dead_tup,
+       pg_size_pretty(pg_relation_size('inmet_bloat')) AS tabela,
+       pg_size_pretty(pg_relation_size('inmet_bloat_idx')) AS indice
+  FROM pg_stat_user_tables WHERE relname = 'inmet_bloat'
+n_live_tup | n_dead_tup | tabela  | indice 
+-----------+------------+---------+--------
+20000      | 40000      | 5088 kB | 1240 kB
+(1 linha)
+
+[VACUUM bloqueado pelo horizonte] => SELECT table_len, tuple_count, dead_tuple_count, dead_tuple_percent, free_percent
+  FROM pgstattuple('inmet_bloat')
+table_len | tuple_count | dead_tuple_count | dead_tuple_percent | free_percent
+----------+-------------+------------------+--------------------+-------------
+5210112   | 20000       | 20000            | 17.97              | 59.72       
+(1 linha)
+
+As versões da última rodada não podem sair: a sessão longa ainda pode precisar delas (veja 'dead row versions cannot be removed yet' e 'removable cutoff').
+
+## Sessão longa encerrada: VACUUM de novo
+=> VACUUM (VERBOSE) inmet_bloat
+  INFO: vacuuming "engine.public.inmet_bloat"
+  INFO: finished vacuuming "engine.public.inmet_bloat": index scans: 1
+pages: 0 removed, 636 remain, 257 scanned (40.41% of total), 0 eagerly scanned
+tuples: 20000 removed, 31918 remain, 0 are dead but not yet removable
+removable cutoff: 779, which was 0 XIDs old when operation ended
+new relfrozenxid: 778, which is 1 XIDs ahead of previous value
+frozen: 0 pages from table (0.00% of total) had 0 tuples frozen
+visibility map: 257 pages set all-visible, 126 pages set all-frozen (0 were all-visible)
+index scan needed: 128 pages from table (20.13% of total) had 19913 dead item identifiers removed
+index "inmet_bloat_idx": pages: 155 in total, 0 newly deleted, 0 currently deleted, 0 reusable
+I/O timings: read: 0.000 ms, write: 0.000 ms
+avg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s
+buffer usage: 821 hits, 0 reads, 0 dirtied
+WAL usage: 670 records, 0 full page images, 223432 bytes, 0 buffers full
+system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s
+  INFO: vacuuming "engine.pg_toast.pg_toast_24657"
+  INFO: finished vacuuming "engine.pg_toast.pg_toast_24657": index scans: 0
+pages: 0 removed, 0 remain, 0 scanned (100.00% of total), 0 eagerly scanned
+tuples: 0 removed, 0 remain, 0 are dead but not yet removable
+removable cutoff: 779, which was 0 XIDs old when operation ended
+new relfrozenxid: 779, which is 1 XIDs ahead of previous value
+frozen: 0 pages from table (100.00% of total) had 0 tuples frozen
+visibility map: 0 pages set all-visible, 0 pages set all-frozen (0 were all-visible)
+index scan not needed: 0 pages from table (100.00% of total) had 0 dead item identifiers removed
+I/O timings: read: 0.000 ms, write: 0.000 ms
+avg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s
+buffer usage: 12 hits, 0 reads, 0 dirtied
+WAL usage: 1 records, 0 full page images, 258 bytes, 0 buffers full
+system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s
+
+[após VACUUM] => SELECT n_live_tup, n_dead_tup,
+       pg_size_pretty(pg_relation_size('inmet_bloat')) AS tabela,
+       pg_size_pretty(pg_relation_size('inmet_bloat_idx')) AS indice
+  FROM pg_stat_user_tables WHERE relname = 'inmet_bloat'
+n_live_tup | n_dead_tup | tabela  | indice 
+-----------+------------+---------+--------
+31918      | 0          | 5088 kB | 1240 kB
+(1 linha)
+
+[após VACUUM] => SELECT table_len, tuple_count, dead_tuple_count, dead_tuple_percent, free_percent
+  FROM pgstattuple('inmet_bloat')
+table_len | tuple_count | dead_tuple_count | dead_tuple_percent | free_percent
+----------+-------------+------------------+--------------------+-------------
+5210112   | 20000       | 0                | 0.0                | 79.65       
+(1 linha)
+
+n_dead_tup zerou, mas o arquivo NÃO encolheu: o espaço virou free_percent, reaproveitável por INSERT/UPDATE futuros (Free Space Map).
+
+## VACUUM FULL reescreve a tabela e devolve espaço ao sistema operacional
+
+[após VACUUM FULL] => SELECT n_live_tup, n_dead_tup,
+       pg_size_pretty(pg_relation_size('inmet_bloat')) AS tabela,
+       pg_size_pretty(pg_relation_size('inmet_bloat_idx')) AS indice
+  FROM pg_stat_user_tables WHERE relname = 'inmet_bloat'
+n_live_tup | n_dead_tup | tabela  | indice
+-----------+------------+---------+-------
+31918      | 0          | 1024 kB | 632 kB
+(1 linha)
+
+[após VACUUM FULL] => SELECT table_len, tuple_count, dead_tuple_count, dead_tuple_percent, free_percent
+  FROM pgstattuple('inmet_bloat')
+table_len | tuple_count | dead_tuple_count | dead_tuple_percent | free_percent
+----------+-------------+------------------+--------------------+-------------
+1048576   | 20000       | 0                | 0.0                | 0.52        
+(1 linha)
+VACUUM FULL pega lock exclusivo durante a reescrita (o PostgreSQL 19 traz REPACK para isso).
+
+## Freeze: defesa contra o wraparound do XID de 32 bits
+  NOTICE: table "inmet_freeze" does not exist, skipping
+
+[antes, após consumir 3000 XIDs] => SELECT c.relfrozenxid, age(c.relfrozenxid) AS idade_xids, t.t_xmin,
+               (t.t_infomask & 768) = 768 AS xmin_congelado
+          FROM pg_class c, heap_page_items(get_raw_page('inmet_freeze', 0)) t
+         WHERE c.relname = 'inmet_freeze'
+relfrozenxid | idade_xids | t_xmin | xmin_congelado
+-------------+------------+--------+---------------
+780          | 3001       | 780    | False         
+(1 linha)
+
+[após VACUUM (FREEZE)] => SELECT c.relfrozenxid, age(c.relfrozenxid) AS idade_xids, t.t_xmin,
+               (t.t_infomask & 768) = 768 AS xmin_congelado
+          FROM pg_class c, heap_page_items(get_raw_page('inmet_freeze', 0)) t
+         WHERE c.relname = 'inmet_freeze'
+relfrozenxid | idade_xids | t_xmin | xmin_congelado
+-------------+------------+--------+---------------
+3781         | 0          | 780    | True          
+(1 linha)
+Com o bit HEAP_XMIN_FROZEN a tupla passa a ser 'mais velha que qualquer XID' e fica visível para sempre; relfrozenxid avança e a idade volta para perto de zero.
+
+[monitoramento da aula (seção 2.3)] => SELECT datname, age(datfrozenxid) AS idade,
+               round(100 * age(datfrozenxid) / 2147483648.0, 4) AS pct_do_limite
+          FROM pg_database ORDER BY idade DESC
+datname   | idade | pct_do_limite
+----------+-------+--------------
+postgres  | 3036  | 0.0001       
+engine    | 3036  | 0.0001       
+template1 | 3036  | 0.0001       
+template0 | 3036  | 0.0001       
+(4 linhas)
+
+=> SELECT name, setting FROM pg_settings WHERE name IN ('vacuum_freeze_min_age', 'autovacuum_freeze_max_age', 'vacuum_failsafe_age') ORDER BY name
+name                      | setting   
+--------------------------+-----------
+autovacuum_freeze_max_age | 200000000 
+vacuum_failsafe_age       | 1600000000
+vacuum_freeze_min_age     | 50000000  
+(3 linhas)

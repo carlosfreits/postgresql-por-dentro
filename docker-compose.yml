@@ -1,0 +1,32 @@
+name: pg-engine-lab
+
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no arquivo .env}
+      POSTGRES_DB: ${POSTGRES_DB:-engine}
+    command:
+      - postgres
+      - -c
+      - log_checkpoints=on
+      - -c
+      - track_io_timing=on
+      - -c
+      - track_wal_io_timing=on
+    ports:
+      # só no loopback: o banco não fica acessível pela rede
+      - "127.0.0.1:${PG_PORT:-5440}:5432"
+    volumes:
+      # Na imagem postgres:18 o volume fica em /var/lib/postgresql (PGDATA = /var/lib/postgresql/18/docker)
+      - pgdata:/var/lib/postgresql
+      - ./init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:
